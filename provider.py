@@ -9,8 +9,8 @@ from bs4 import BeautifulSoup
 class MediaProvider:
     def __init__(self) -> None:
         self.site_url = os.getenv("SITE_BASE_URL", "https://onflix.lat").rstrip("/")
-        self.api_base_url = os.getenv("MEDIA_API_BASE_URL", "https://k8s.onflixcdn.com/api").rstrip("/")
-        self.api_key = os.getenv("MEDIA_API_KEY", "").strip().strip('"').strip()
+        self.api_base_url = os.getenv("MEDIA_API_BASE_URL", "https://onflixcdn.com").rstrip("/")
+        self.api_key = os.getenv("MEDIA_API_KEY", "")
         self._cache: Dict[str, Any] = {}
         self._cache_ttl = 300
 
@@ -23,7 +23,7 @@ class MediaProvider:
         }
         if is_api:
             headers["Accept"] = "application/json, text/plain, */*"
-            if self.api_key and self.api_key.isascii():
+            if self.api_key:
                 headers["x-api-token"] = self.api_key
         else:
             headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -97,7 +97,34 @@ class MediaProvider:
             print(f"[Search Error] {e}")
             return []
 
-    def _extract_watch_data(self, slug: str, server_path: str = "vietsub-sn/vietsub/1") -> Dict[str, Any]:
+    def _discover_watch_paths(self, slug: str) -> List[str]:
+        cache_key = f"paths_{slug}"
+        cached = self._get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        paths: List[str] = []
+        detail_url = f"{self.site_url}/phim/{slug}"
+        try:
+            with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+                resp = client.get(detail_url, headers=self._get_headers(is_api=False))
+                unescaped = resp.text.replace('\\"', '"').replace("\\/", "/")
+                matches = re.findall(
+                    rf'/xem-phim/{re.escape(slug)}/([a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+)',
+                    unescaped,
+                )
+                seen = set()
+                for m in matches:
+                    if m not in seen:
+                        seen.add(m)
+                        paths.append(m)
+        except Exception as e:
+            print(f"[Discover Paths Error] {e}")
+
+        self._set_cached(cache_key, paths)
+        return paths
+
+    def _extract_watch_data(self, slug: str, server_path: str) -> Dict[str, Any]:
         cache_key = f"watch_{slug}_{server_path}"
         cached = self._get_cached(cache_key)
         if cached is not None:
@@ -115,19 +142,15 @@ class MediaProvider:
                 m3u8_matches = re.findall(r'https?://[^\s"\'<>\\]+\.m3u8[^\s"\'<>\\]*', unescaped)
                 seen = set()
                 for link in m3u8_matches:
-                    # Unwrap player URLs like .../player/?url=https://cdn/.../index.m3u8
-                    if "?url=" in link:
-                        inner = link.split("?url=", 1)[1].split("&")[0]
-                        from urllib.parse import unquote as _uq
-                        inner = _uq(inner)
-                        if ".m3u8" in inner:
-                            link = inner
                     if link not in seen:
                         seen.add(link)
                         result["m3u8"].append(link)
 
-                ep_links = re.findall(rf'/xem-phim/{re.escape(slug)}/([a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/(\d+))', unescaped)
-                ep_nums = sorted({int(m[1]) for m in ep_links})
+                ep_links = re.findall(
+                    rf'/xem-phim/{re.escape(slug)}/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+/(\d+)',
+                    unescaped,
+                )
+                ep_nums = sorted({int(m) for m in ep_links})
                 if not ep_nums:
                     ep_nums = [1]
                 result["episodes"] = ep_nums
@@ -151,7 +174,9 @@ class MediaProvider:
 
     def get_meta(self, media_type: str, media_id: str) -> Optional[Dict[str, Any]]:
         slug = media_id.replace("personal_series_", "").replace("personal_movie_", "")
-        watch_data = self._extract_watch_data(slug)
+        paths = self._discover_watch_paths(slug)
+        first_path = paths[0] if paths else ("vietsub-1-nc/vietsub/full" if media_type == "movie" else "vietsub-sn/vietsub/1")
+        watch_data = self._extract_watch_data(slug, first_path)
 
         meta: Dict[str, Any] = {
             "id": media_id,
@@ -179,49 +204,34 @@ class MediaProvider:
     def get_stream(self, media_type: str, media_id: str) -> List[Dict[str, Any]]:
         parts = media_id.split(":")
         base_id = parts[0]
-        episode = parts[2] if len(parts) >= 3 else "1"
+        is_movie = media_type == "movie" or base_id.startswith("personal_movie_")
+        episode = "full" if is_movie else (parts[2] if len(parts) >= 3 else "1")
         slug = base_id.replace("personal_series_", "").replace("personal_movie_", "")
 
-        streams: List[Dict[str, Any]] = []
-        server_candidates = [
-            ("Vietsub (SN)", f"vietsub-sn/vietsub/{episode}"),
-            ("Vietsub #1 (NC)", f"vietsub-1-nc/vietsub/{episode}"),
-            ("Thuyết Minh", f"thuyet-minh-sn/thuyet-minh/{episode}"),
+        discovered = self._discover_watch_paths(slug)
+        server_prefixes: List[str] = []
+        seen_prefix = set()
+
+        for p in discovered:
+            seg = p.split("/")
+            if len(seg) >= 2:
+                prefix = f"{seg[0]}/{seg[1]}"
+                if prefix not in seen_prefix:
+                    seen_prefix.add(prefix)
+                    server_prefixes.append(prefix)
+
+        fallbacks = [
+            "vietsub-1-nc/vietsub",
+            "vietsub-sn/vietsub",
+            "thuyet-minh-1-nc/thuyet-minh",
+            "thuyet-minh-sn/thuyet-minh",
+            "long-tieng-1-nc/long-tieng",
+            "long-tieng-sn/long-tieng",
         ]
+        for fb in fallbacks:
+            if fb not in seen_prefix:
+                seen_prefix.add(fb)
+                server_prefixes.append(fb)
 
-        seen_urls = set()
-        for label, path in server_candidates:
-            data = self._extract_watch_data(slug, server_path=path)
-            for idx, m3u8_url in enumerate(data.get("m3u8", [])):
-                if m3u8_url in seen_urls:
-                    continue
-                seen_urls.add(m3u8_url)
-                streams.append({
-                    "name": f"ONFLIX - {label}",
-                    "title": f"Tập {episode} - Server {idx + 1} (Embed Referer)",
-                    "url": m3u8_url,
-                    "headers": {
-                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
-                        "Referer": "https://playembed.vip",
-                    },
-                })
-                streams.append({
-                    "name": f"ONFLIX - {label}",
-                    "title": f"Tập {episode} - Server {idx + 1} (Direct)",
-                    "url": m3u8_url,
-                    "headers": {},
-                })
+        ep_candidates = ["full", "1"] if is_movie else [episode]
 
-        return streams
-
-    def iter_playlist_entries(self) -> List[Dict[str, Any]]:
-        entries: List[Dict[str, Any]] = []
-        for item in self.get_catalog("movie", "personal_movies")[:10]:
-            for s in self.get_stream("movie", item["id"]):
-                entries.append({
-                    "title": f"{item['name']} ({s['name']})",
-                    "group": "Phim Lẻ Mới",
-                    "url": s["url"],
-                    "headers": s.get("headers", {}),
-                })
-        return entries
