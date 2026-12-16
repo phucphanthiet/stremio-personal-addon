@@ -10,10 +10,7 @@ class MediaProvider:
     def __init__(self) -> None:
         self.site_url = os.getenv("SITE_BASE_URL", "https://onflix.lat").rstrip("/")
         self.api_base_url = os.getenv("MEDIA_API_BASE_URL", "https://k8s.onflixcdn.com/api").rstrip("/")
-        self.api_key = os.getenv(
-            "MEDIA_API_KEY",
-            "013b541ac53a4f1b78798db35e284da4a40488b92f9aaa9abc1345690083f6e9",
-        )
+        self.api_key = os.getenv("MEDIA_API_KEY", "")
         self._cache: Dict[str, Any] = {}
         self._cache_ttl = 300
 
