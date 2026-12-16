@@ -10,7 +10,7 @@ class MediaProvider:
     def __init__(self) -> None:
         self.site_url = os.getenv("SITE_BASE_URL", "https://onflix.lat").rstrip("/")
         self.api_base_url = os.getenv("MEDIA_API_BASE_URL", "https://k8s.onflixcdn.com/api").rstrip("/")
-        self.api_key = os.getenv("MEDIA_API_KEY", "")
+        self.api_key = os.getenv("MEDIA_API_KEY", "").strip().strip('"').strip()
         self._cache: Dict[str, Any] = {}
         self._cache_ttl = 300
 
@@ -23,7 +23,8 @@ class MediaProvider:
         }
         if is_api:
             headers["Accept"] = "application/json, text/plain, */*"
-            headers["x-api-token"] = self.api_key
+            if self.api_key and self.api_key.isascii():
+                headers["x-api-token"] = self.api_key
         else:
             headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         return headers
