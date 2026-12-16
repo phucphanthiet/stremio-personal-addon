@@ -172,6 +172,9 @@ def stream(media_type: str, media_id: str) -> dict[str, Any]:
             # Stremio passes these headers through its streaming proxy.
             # Typical keys: "User-Agent", "Referer".
             stream_obj["behaviorHints"] = {
+                 
+"notWebReady": True
+,
                 "proxyHeaders": {"request": headers},
             }
         streams.append(stream_obj)
