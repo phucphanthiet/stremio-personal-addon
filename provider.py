@@ -115,6 +115,13 @@ class MediaProvider:
                 m3u8_matches = re.findall(r'https?://[^\s"\'<>\\]+\.m3u8[^\s"\'<>\\]*', unescaped)
                 seen = set()
                 for link in m3u8_matches:
+                    # Unwrap player URLs like .../player/?url=https://cdn/.../index.m3u8
+                    if "?url=" in link:
+                        inner = link.split("?url=", 1)[1].split("&")[0]
+                        from urllib.parse import unquote as _uq
+                        inner = _uq(inner)
+                        if ".m3u8" in inner:
+                            link = inner
                     if link not in seen:
                         seen.add(link)
                         result["m3u8"].append(link)
