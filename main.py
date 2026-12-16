@@ -1,42 +1,27 @@
-"""FastAPI Stremio addon server for a personal / licensed media source.
-
-Endpoints
----------
-GET /manifest.json
-GET /catalog/{type}/{id}.json
-GET /catalog/{type}/{id}/search={query}.json
-GET /catalog/{type}/{id}/skip={skip}.json
-GET /meta/{type}/{id}.json
-GET /stream/{type}/{id}.json
-GET /playlist.m3u
-GET /health
-
-All data comes from :class:`provider.MediaProvider`; replace the mock
-implementation there with your own library/API.  This server never scrapes
-third-party sites.
-"""
-
 from __future__ import annotations
 
 import os
 from typing import Any
-from urllib.parse import parse_qsl, unquote
+from urllib.parse import parse_qsl, quote, unquote, urljoin
 
-from fastapi import FastAPI, HTTPException
+import httpx
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 
 from provider import MediaProvider
 
 ADDON_ID = os.getenv("ADDON_ID", "org.personal.library")
 ADDON_NAME = os.getenv("ADDON_NAME", "Personal Library")
 ADDON_VERSION = os.getenv("ADDON_VERSION", "1.0.0")
+PUBLIC_BASE_URL = os.getenv(
+    "PUBLIC_BASE_URL", "https://onrender.com"
+).rstrip("/")
 
 provider = MediaProvider()
 
 app = FastAPI(title=ADDON_NAME, version=ADDON_VERSION)
 
-# Stremio requires CORS on every addon response.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -101,10 +86,7 @@ def manifest() -> dict[str, Any]:
         "id": ADDON_ID,
         "version": ADDON_VERSION,
         "name": ADDON_NAME,
-        "description": (
-            "Stremio addon for your own licensed/personal media library. "
-            "Ships with Creative Commons open-movie mock data."
-        ),
+        "description": "ONFLIX Personal Library Addon with built-in HLS Proxy.",
         "resources": ["catalog", "meta", "stream"],
         "types": ["movie", "series"],
         "catalogs": _CATALOGS,
@@ -127,7 +109,6 @@ def catalog_search(media_type: str, catalog_id: str, query: str) -> dict[str, An
 
 @app.get("/catalog/{media_type}/{catalog_id}/{extra}.json")
 def catalog_extra(media_type: str, catalog_id: str, extra: str) -> dict[str, Any]:
-    """Handle combined extras, e.g. ``search=foo&skip=100`` or ``skip=100``."""
     _check_catalog(media_type, catalog_id)
     params = dict(parse_qsl(unquote(extra), keep_blank_values=True))
     try:
@@ -150,6 +131,61 @@ def meta(media_type: str, media_id: str) -> dict[str, Any]:
     return {"meta": result}
 
 
+@app.get("/proxy.m3u8")
+async def proxy_m3u8(url: str = Query(...), ref: str = Query("https://playembed.vip")) -> Response:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+        "Referer": ref,
+        "Origin": ref.rstrip("/"),
+        "Accept": "*/*",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            text = resp.text
+
+            # Nếu không phải file M3U8 hợp lệ, trả lỗi rõ ràng
+            if "#EXTM3U" not in text:
+                raise HTTPException(status_code=502, detail="Invalid M3U8 response from CDN")
+
+            base_url = str(resp.url)
+            out_lines = []
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("#"):
+                    # Xử lý URI bên trong thẻ #EXT-X-KEY hoặc #EXT-X-STREAM-INF nếu có
+                    if 'URI="' in stripped:
+                        parts = stripped.split('URI="')
+                        sub_uri = parts[1].split('"')[0]
+                        abs_sub = urljoin(base_url, sub_uri)
+                        if ".m3u8" in abs_sub:
+                            proxied = f"{PUBLIC_BASE_URL}/proxy.m3u8?url={quote(abs_sub, safe='')}&ref={quote(ref, safe='')}"
+                            stripped = stripped.replace(sub_uri, proxied)
+                        else:
+                            stripped = stripped.replace(sub_uri, abs_sub)
+                    out_lines.append(stripped)
+                else:
+                    abs_url = urljoin(base_url, stripped)
+                    if ".m3u8" in abs_url:
+                        out_lines.append(
+                            f"{PUBLIC_BASE_URL}/proxy.m3u8?url={quote(abs_url, safe='')}&ref={quote(ref, safe='')}"
+                        )
+                    else:
+                        out_lines.append(abs_url)
+
+            cleaned = "\n".join(out_lines) + "\n"
+            return Response(
+                content=cleaned,
+                media_type="application/vnd.apple.mpegurl",
+                headers={"Access-Control-Allow-Origin": "*"},
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Proxy error: {exc}") from exc
+
+
 @app.get("/stream/{media_type}/{media_id}.json")
 def stream(media_type: str, media_id: str) -> dict[str, Any]:
     _check_type(media_type)
@@ -158,24 +194,35 @@ def stream(media_type: str, media_id: str) -> dict[str, Any]:
         url = entry.get("url")
         if not url:
             continue
-        stream_obj: dict[str, Any] = {
-            "name": entry.get("name", ADDON_NAME),
-            "title": entry.get("title", ""),
-            "url": url,
-        }
         headers = {
             str(k): str(v)
             for k, v in (entry.get("headers") or {}).items()
             if v
         }
+        ref = headers.get("Referer") or "https://playembed.vip"
+
+        # Luồng 1: Chạy qua Proxy M3U8 trên Render (tương thích tốt nhất với iOS Nuvio & Android TV)
+        proxy_url = f"{PUBLIC_BASE_URL}/proxy.m3u8?url={quote(url, safe='')}&ref={quote(ref, safe='')}"
+        streams.append({
+            "name": entry.get("name", ADDON_NAME),
+            "title": f"{entry.get('title', '')} [Proxy]".strip(),
+            "url": proxy_url,
+            "behaviorHints": {"notWebReady": True},
+        })
+
+        # Luồng 2: Chạy trực tiếp kèm proxyHeaders của Stremio
+        direct_obj: dict[str, Any] = {
+            "name": entry.get("name", ADDON_NAME),
+            "title": f"{entry.get('title', '')} [Direct]".strip(),
+            "url": url,
+        }
         if headers:
-            # Stremio passes these headers through its streaming proxy.
-            # Typical keys: "User-Agent", "Referer".
-            stream_obj["behaviorHints"] = {
-                 "notWebReady": True,
+            direct_obj["behaviorHints"] = {
+                "notWebReady": True,
                 "proxyHeaders": {"request": headers},
             }
-        streams.append(stream_obj)
+        streams.append(direct_obj)
+
     return {"streams": streams}
 
 
