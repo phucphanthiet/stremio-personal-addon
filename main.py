@@ -14,8 +14,9 @@ from provider import MediaProvider
 ADDON_ID = os.getenv("ADDON_ID", "org.personal.library")
 ADDON_NAME = os.getenv("ADDON_NAME", "Personal Library")
 ADDON_VERSION = os.getenv("ADDON_VERSION", "1.0.0")
-PUBLIC_BASE_URL = os.getenv(
-    "PUBLIC_BASE_URL", "https://onrender.com"
+PUBLIC_BASE_URL = (
+    os.getenv("PUBLIC_BASE_URL")
+    or os.getenv("RENDER_EXTERNAL_URL", "http://localhost:7000")
 ).rstrip("/")
 
 provider = MediaProvider()

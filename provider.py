@@ -184,7 +184,7 @@ class MediaProvider:
             ("Thuyết Minh", f"thuyet-minh-sn/thuyet-minh/{episode}"),
         ]
 
-                seen_urls = set()
+        seen_urls = set()
         for label, path in server_candidates:
             data = self._extract_watch_data(slug, server_path=path)
             for idx, m3u8_url in enumerate(data.get("m3u8", [])):
@@ -205,11 +205,6 @@ class MediaProvider:
                     "title": f"Tập {episode} - Server {idx + 1} (Direct)",
                     "url": m3u8_url,
                     "headers": {},
-                })
-
-                        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
-                        "Referer": f"{self.site_url}/",
-                    },
                 })
 
         return streams
